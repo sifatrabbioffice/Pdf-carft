@@ -1,9 +1,9 @@
 name: Build PDFCraft Unsigned IPA
 
 on:
-  workflow_dispatch:          # 手动触发
+  workflow_dispatch:
   push:
-    branches: [ main, master ] # 推送到主分支时自动触发
+    branches: [ main, master ]
 
 jobs:
   build-ios:
@@ -14,20 +14,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
+      - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24        # Capacitor 9 最低要求 Node 24
+          cache: 'npm'
 
       - name: Download latest PDFCraft web build
         id: download
         run: |
           echo "Fetching latest release..."
-          RELEASE_JSON=$(curl -sL https://api.github.com/repos/storytold/pdfcraft/releases/latest)
+          RELEASE_JSON=$(curl -sL -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+            https://api.github.com/repos/storytold/pdfcraft/releases/latest)
           WEB_URL=$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name | test("pdfcraft-web-.*\\.zip")) | .browser_download_url' | head -n1)
 
           if [ -z "$WEB_URL" ] || [ "$WEB_URL" = "null" ]; then
-            echo "::error::Could not find a pdfcraft-web-*.zip asset in the latest release."
+            echo "::error::Could not find pdfcraft-web-*.zip in latest release."
             echo "$RELEASE_JSON" | jq -r '.assets[].name'
             exit 1
           fi
@@ -37,7 +39,6 @@ jobs:
           mkdir -p web
           unzip -q pdfcraft-web.zip -d web
 
-          # 有些 zip 解压后会多一层目录，这里自动拍平
           if [ ! -f web/index.html ]; then
             SUBDIR=$(find web -maxdepth 1 -mindepth 1 -type d | head -n1)
             if [ -n "$SUBDIR" ] && [ -f "$SUBDIR/index.html" ]; then
@@ -45,14 +46,13 @@ jobs:
               rm -rf "$SUBDIR"
             fi
           fi
-          test -f web/index.html || { echo "::error::index.html not found after extraction."; exit 1; }
-          echo "Web build ready. Files:"
+          test -f web/index.html || { echo "::error::index.html not found."; exit 1; }
           ls -la web | head
 
-      - name: Initialize Capacitor project
+      - name: Initialize Capacitor 9 project
         run: |
           npm init -y
-          npm install @capacitor/core@latest @capacitor/ios@latest @capacitor/cli@latest
+          npm install @capacitor/core@9 @capacitor/ios@9 @capacitor/cli@9
           npx cap init "PDFCraft" com.storytold.pdfcraft --web-dir=web
 
       - name: Add iOS platform
@@ -69,13 +69,11 @@ jobs:
           p = pathlib.Path('ios/App/App.xcodeproj/project.pbxproj')
           t = p.read_text()
 
-          # 禁用自动签名，清空 Team / Identity / Profile
           t = re.sub(r'CODE_SIGN_STYLE = [^;]+;', 'CODE_SIGN_STYLE = Manual;', t)
           t = re.sub(r'DEVELOPMENT_TEAM = [^;]+;', 'DEVELOPMENT_TEAM = "";', t)
           t = re.sub(r'CODE_SIGN_IDENTITY = [^;]+;', 'CODE_SIGN_IDENTITY = "";', t)
           t = re.sub(r'PROVISIONING_PROFILE_SPECIFIER = [^;]+;', 'PROVISIONING_PROFILE_SPECIFIER = "";', t)
 
-          # 如果文件里没有 CODE_SIGNING_ALLOWED，追加一个全局禁用
           if 'CODE_SIGNING_ALLOWED' not in t:
               t = t.replace(
                   'buildSettings = {',
