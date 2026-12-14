@@ -1,0 +1,125 @@
+name: Build PDFCraft Unsigned IPA
+
+on:
+  workflow_dispatch:          # 手动触发
+  push:
+    branches: [ main, master ] # 推送到主分支时自动触发
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download latest PDFCraft web build
+        id: download
+        run: |
+          echo "Fetching latest release..."
+          RELEASE_JSON=$(curl -sL https://api.github.com/repos/storytold/pdfcraft/releases/latest)
+          WEB_URL=$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name | test("pdfcraft-web-.*\\.zip")) | .browser_download_url' | head -n1)
+
+          if [ -z "$WEB_URL" ] || [ "$WEB_URL" = "null" ]; then
+            echo "::error::Could not find a pdfcraft-web-*.zip asset in the latest release."
+            echo "$RELEASE_JSON" | jq -r '.assets[].name'
+            exit 1
+          fi
+
+          echo "Downloading: $WEB_URL"
+          curl -L -o pdfcraft-web.zip "$WEB_URL"
+          mkdir -p web
+          unzip -q pdfcraft-web.zip -d web
+
+          # 有些 zip 解压后会多一层目录，这里自动拍平
+          if [ ! -f web/index.html ]; then
+            SUBDIR=$(find web -maxdepth 1 -mindepth 1 -type d | head -n1)
+            if [ -n "$SUBDIR" ] && [ -f "$SUBDIR/index.html" ]; then
+              mv "$SUBDIR"/* web/
+              rm -rf "$SUBDIR"
+            fi
+          fi
+          test -f web/index.html || { echo "::error::index.html not found after extraction."; exit 1; }
+          echo "Web build ready. Files:"
+          ls -la web | head
+
+      - name: Initialize Capacitor project
+        run: |
+          npm init -y
+          npm install @capacitor/core@latest @capacitor/ios@latest @capacitor/cli@latest
+          npx cap init "PDFCraft" com.storytold.pdfcraft --web-dir=web
+
+      - name: Add iOS platform
+        run: npx cap add ios
+
+      - name: Sync Capacitor iOS
+        run: npx cap sync ios
+
+      - name: Patch Xcode project to disable code signing
+        run: |
+          python3 - <<'EOF'
+          import re, pathlib
+
+          p = pathlib.Path('ios/App/App.xcodeproj/project.pbxproj')
+          t = p.read_text()
+
+          # 禁用自动签名，清空 Team / Identity / Profile
+          t = re.sub(r'CODE_SIGN_STYLE = [^;]+;', 'CODE_SIGN_STYLE = Manual;', t)
+          t = re.sub(r'DEVELOPMENT_TEAM = [^;]+;', 'DEVELOPMENT_TEAM = "";', t)
+          t = re.sub(r'CODE_SIGN_IDENTITY = [^;]+;', 'CODE_SIGN_IDENTITY = "";', t)
+          t = re.sub(r'PROVISIONING_PROFILE_SPECIFIER = [^;]+;', 'PROVISIONING_PROFILE_SPECIFIER = "";', t)
+
+          # 如果文件里没有 CODE_SIGNING_ALLOWED，追加一个全局禁用
+          if 'CODE_SIGNING_ALLOWED' not in t:
+              t = t.replace(
+                  'buildSettings = {',
+                  'buildSettings = {\n\t\t\t\tCODE_SIGNING_ALLOWED = NO;'
+              )
+
+          p.write_text(t)
+          print("Xcode project patched for unsigned build.")
+          EOF
+
+      - name: Archive unsigned app
+        run: |
+          xcodebuild archive \
+            -project ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            DEVELOPMENT_TEAM="" \
+            SWIFT_OPTIMIZATION_LEVEL="-Onone" \
+            -quiet
+
+      - name: Verify archive
+        run: |
+          test -d "$RUNNER_TEMP/App.xcarchive" || { echo "::error::Archive not found"; exit 1; }
+          ls -la "$RUNNER_TEMP/App.xcarchive/Products/Applications/"
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p "$RUNNER_TEMP/Payload"
+          APP_PATH=$(find "$RUNNER_TEMP/App.xcarchive/Products/Applications" -maxdepth 1 -name "*.app" | head -n1)
+          test -n "$APP_PATH" || { echo "::error::No .app bundle found"; exit 1; }
+          cp -R "$APP_PATH" "$RUNNER_TEMP/Payload/"
+          cd "$RUNNER_TEMP"
+          zip -r App-unsigned.ipa Payload/
+          ls -lh App-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PDFCraft-unsigned-ipa
+          path: ${{ runner.temp }}/App-unsigned.ipa
+          retention-days: 14
