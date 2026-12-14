@@ -18,7 +18,7 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 24        # Capacitor 9 最低要求 Node 24
-          cache: 'npm'
+          # 故意不开启 cache: 'npm'，因为仓库没有 package-lock.json
 
       - name: Download latest PDFCraft web build
         id: download
